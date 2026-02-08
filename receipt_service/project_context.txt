@@ -1,0 +1,852 @@
+Project file structure:
+=======================
+./
+    .env.example
+    Dockerfile
+    __init__.py
+    config.py
+    docker-compose.yml
+    main.py
+    ocr_engine.py
+    preprocessing.py
+    requirements.txt
+    schemas.py
+    test_client.py
+    ticket_parser.py
+    .pytest_cache/
+        .gitignore
+        CACHEDIR.TAG
+        README.md
+        v/
+            cache/
+                lastfailed
+                nodeids
+                stepwise
+    tests/
+        __init__.py
+        test_api.py
+        test_parser.py
+
+
+File Contents:
+===============
+
+
+--- FILE: .env.example ---
+
+RECEIPT_OCR_LANG=en
+RECEIPT_OCR_USE_ANGLE_CLS=True
+RECEIPT_MAX_IMAGE_BYTES=20000000
+RECEIPT_LOG_LEVEL=INFO
+RECEIPT_LOG_FORMAT=json
+RECEIPT_ENABLE_DOCS=True
+
+
+--- FILE: Dockerfile ---
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# System deps for OpenCV and PaddleOCR
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# Pre-download OCR models at build time to avoid runtime delays/errors
+# We set env vars to ensure we use the same config as production
+ENV RECEIPT_OCR_LANG=en
+ENV RECEIPT_OCR_USE_ANGLE_CLS=True
+RUN python -c "from ocr_engine import get_ocr_model; get_ocr_model()"
+
+EXPOSE 8000
+
+# Healthcheck to ensure container is ready
+HEALTHCHECK CMD curl -f http://localhost:8000/health || exit 1
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+
+--- FILE: __init__.py ---
+
+
+
+--- FILE: config.py ---
+
+"""config.py — Centralised settings loaded from environment variables."""
+
+from pydantic_settings import BaseSettings
+from typing import List
+
+class Settings(BaseSettings):
+    ocr_lang: str = "en"
+    ocr_use_angle_cls: bool = True
+    max_image_bytes: int = 20_000_000
+    allowed_origins: List[str] = ["*"]
+    log_level: str = "INFO"
+    log_format: str = "json"          # "json" or "text"
+    enable_docs: bool = True          # disable Swagger in production
+
+    class Config:
+        env_file = ".env"
+        env_prefix = "RECEIPT_"
+
+settings = Settings()
+
+
+--- FILE: docker-compose.yml ---
+
+version: "3.9"
+services:
+  receipt-api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      # Mount a local directory for testing/processing if needed
+      # - ./receipts:/data/receipts
+      # For development, we can mount source code to avoid rebuilding
+      - ./:/app
+    environment:
+      - RECEIPT_LOG_LEVEL=INFO
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+
+--- FILE: main.py ---
+
+"""
+FastAPI service: Search Ticket Informations
+
+Accepts a file path or uploaded image, runs PaddleOCR, and returns
+structured ticket data (restaurant name, display ID, platform, dishes).
+
+Run with:
+    uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
+"""
+
+import logging
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.responses import RedirectResponse
+
+from .config import settings
+from .schemas import ImageUrlRequest, TicketResponse
+from .ocr_engine import run_ocr, image_from_path, image_from_bytes, image_from_url, get_ocr_model
+from .ticket_parser import parse_ticket
+
+# ── Logging Setup ─────────────────────────────────────────────
+logging.basicConfig(
+    level=settings.log_level,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s' if settings.log_format == "text" 
+           else '{"time": "%(asctime)s", "name": "%(name)s", "level": "%(levelname)s", "message": "%(message)s"}'
+)
+logger = logging.getLogger(__name__)
+
+
+# ── Lifespan Context Manager ──────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Pre-load resources and clean up on shutdown."""
+    logger.info("Starting up Receipt Service...")
+    # Warm up OCR model
+    get_ocr_model()
+    logger.info("OCR model loaded and ready.")
+    yield
+    logger.info("Shutting down Receipt Service...")
+
+
+app = FastAPI(
+    title="Receipt Ticket Extraction API",
+    description="Extract structured information from delivery/restaurant receipts",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.enable_docs else None,
+    redoc_url="/redoc" if settings.enable_docs else None,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── Root Redirect ─────────────────────────────────────────────
+@app.get("/", include_in_schema=False)
+async def root():
+    return RedirectResponse(url="/docs")
+
+
+# ── Health check ──────────────────────────────────────────────
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+# ── POST /tickets/extract — from URL ─────────────────────────
+@app.post("/tickets/extract", response_model=TicketResponse)
+async def extract_from_url(req: ImageUrlRequest):
+    """
+    Extract ticket info from a receipt image URL (e.g. CDN link).
+    """
+    start_time = time.time()
+    try:
+        image = image_from_url(req.image_url)
+        lines = run_ocr(image)
+
+        if not lines:
+            processing_time = (time.time() - start_time) * 1000
+            return TicketResponse(
+                success=False, 
+                error="No text detected in image.",
+                processing_time_ms=processing_time
+            )
+
+        ticket = parse_ticket(lines)
+        processing_time = (time.time() - start_time) * 1000
+        
+        return TicketResponse(
+            success=True, 
+            ticket=ticket,
+            processing_time_ms=processing_time
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Unexpected error during extraction")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ── POST /tickets/upload — from file upload ──────────────────
+@app.post("/tickets/upload", response_model=TicketResponse)
+async def extract_from_upload(file: UploadFile = File(...)):
+    """
+    Extract ticket info from an uploaded receipt image.
+    ACCEPTS: JPEG, PNG, BMP, TIFF, WEBP
+    """
+    start_time = time.time()
+    
+    # Basic mime type check (can be improved with python-magic if needed)
+    allowed_types = {"image/jpeg", "image/png", "image/bmp", "image/tiff", "image/webp"}
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type: {file.content_type}. Use JPEG/PNG.",
+        )
+
+    try:
+        contents = await file.read()
+        if len(contents) > settings.max_image_bytes:
+             raise HTTPException(status_code=413, detail="Image too large")
+
+        image = image_from_bytes(contents)
+        lines = run_ocr(image)
+
+        if not lines:
+            processing_time = (time.time() - start_time) * 1000
+            return TicketResponse(
+                success=False, 
+                error="No text detected in image.",
+                processing_time_ms=processing_time
+            )
+
+        ticket = parse_ticket(lines)
+        processing_time = (time.time() - start_time) * 1000
+        
+        return TicketResponse(
+            success=True, 
+            ticket=ticket,
+            processing_time_ms=processing_time
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Unexpected error during extraction")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+--- FILE: ocr_engine.py ---
+
+"""PaddleOCR engine with lazy singleton initialization."""
+
+import logging
+from functools import lru_cache
+
+import cv2
+import numpy as np
+import requests
+from paddleocr import PaddleOCR
+
+from .config import settings
+from .preprocessing import preprocess_receipt
+
+logger = logging.getLogger(__name__)
+
+
+
+@lru_cache(maxsize=1)
+def get_ocr_model() -> PaddleOCR:
+    """Load PaddleOCR once and cache it for all subsequent requests."""
+    logger.info("Loading PaddleOCR model (lang=%s use_angle_cls=%s)…", 
+                settings.ocr_lang, settings.ocr_use_angle_cls)
+    return PaddleOCR(
+        use_angle_cls=settings.ocr_use_angle_cls,
+        lang=settings.ocr_lang,
+        device="cpu",
+    )
+
+
+def run_ocr(image: np.ndarray) -> list[dict]:
+    """Run OCR on a BGR numpy array. Returns sorted text lines."""
+    # Enhance image before OCR
+    processed_image = preprocess_receipt(image)
+
+    ocr = get_ocr_model()
+    results = ocr.ocr(processed_image)
+
+    if not results or results[0] is None:
+        return []
+
+    lines = []
+    for line in results[0]:
+        bbox, (text, score) = line[0], line[1]
+        lines.append({
+            "text": text.strip(),
+            "score": round(score, 4),
+            "bbox": bbox,
+        })
+
+    # Sort top-to-bottom by average Y coordinate
+    lines.sort(key=lambda l: sum(pt[1] for pt in l["bbox"]) / 4)
+    return lines
+
+
+def image_from_path(file_path: str) -> np.ndarray:
+    """Read an image from disk using OpenCV."""
+    image = cv2.imread(file_path)
+    if image is None:
+        raise ValueError(f"Cannot read image at: {file_path}")
+    return image
+
+
+def image_from_url(url: str) -> np.ndarray:
+    """Download an image from a URL and decode it."""
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        return image_from_bytes(response.content)
+    except requests.RequestException as e:
+        raise ValueError(f"Failed to fetch image from URL: {e}")
+
+def image_from_bytes(data: bytes) -> np.ndarray:
+
+    """Decode an in-memory image buffer."""
+    arr = np.frombuffer(data, dtype=np.uint8)
+    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Failed to decode uploaded image.")
+    return image
+
+
+--- FILE: preprocessing.py ---
+
+"""preprocessing.py — Image enhancement pipeline for receipt photos."""
+
+import cv2
+import numpy as np
+
+def preprocess_receipt(image: np.ndarray) -> np.ndarray:
+    """Enhance a receipt image before OCR."""
+    # 1. Convert to grayscale
+    if len(image.shape) == 3 and image.shape[2] == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image
+
+    # 2. Denoise
+    # h=10 is a good starting point for strength
+    denoised = cv2.fastNlMeansDenoising(gray, h=10)
+
+    # 3. Adaptive thresholding to handle uneven lighting/shadows
+    # binary thresholding might lose details in shadows, adaptive is better
+    thresh = cv2.adaptiveThreshold(
+        denoised, 255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        blockSize=15,
+        C=8,
+    )
+
+    # 4. Slight dilation to connect broken characters (common in dot-matrix prints)
+    kernel = np.ones((1, 1), np.uint8)
+    processed = cv2.dilate(thresh, kernel, iterations=1)
+
+    # 5. Convert back to BGR (PaddleOCR expects 3 channels usually, though it can handle gray)
+    # Converting to BGR ensures compatibility with standard downstream flows
+    return cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
+
+
+--- FILE: requirements.txt ---
+
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+paddleocr>=2.9.0
+paddlepaddle>=3.0.0
+opencv-python-headless>=4.10.0
+numpy>=1.24
+requests>=2.31
+python-multipart>=0.0.9
+pydantic-settings
+httpx
+pytest
+
+--- FILE: schemas.py ---
+
+from typing import List, Optional
+from pydantic import BaseModel, Field
+from datetime import date
+
+class DishItem(BaseModel):
+    name: str
+    quantity: int = 1
+    price: Optional[float] = None
+    options: List[str] = []
+
+class TicketInfo(BaseModel):
+    restaurant_name: Optional[str] = None
+    display_id: Optional[str] = None
+    platform: Optional[str] = None
+    order_date: Optional[str] = None
+    customer_name: Optional[str] = None
+    payment_method: Optional[str] = None       # ✨ NEW
+    total: Optional[float] = None
+    currency: str = "EUR"
+    dishes: List[DishItem] = []
+    raw_text: str = Field("", description="Full OCR text for debugging")
+
+class TicketResponse(BaseModel):
+    success: bool
+    ticket: Optional[TicketInfo] = None
+    error: Optional[str] = None
+    processing_time_ms: Optional[float] = None  # ✨ NEW
+
+class ImageUrlRequest(BaseModel):
+    image_url: str
+
+
+
+--- FILE: test_client.py ---
+
+import requests
+import sys
+import os
+
+def test_health():
+    try:
+        r = requests.get("http://localhost:8000/health")
+        print(f"Health Check: {r.status_code} {r.json()}")
+    except Exception as e:
+        print(f"Health Check Failed: {e}")
+
+def test_upload(image_path):
+    if not os.path.exists(image_path):
+        print(f"File not found: {image_path}")
+        return
+
+    url = "http://localhost:8000/tickets/upload"
+    files = {'file': open(image_path, 'rb')}
+    try:
+        r = requests.post(url, files=files)
+        if r.status_code == 200:
+            print("Upload Success:")
+            print(r.json())
+        else:
+            print(f"Upload Failed: {r.status_code}")
+            print(r.text)
+    except Exception as e:
+        print(f"Upload Error: {e}")
+
+if __name__ == "__main__":
+    test_health()
+    if len(sys.argv) > 1:
+        test_upload(sys.argv[1])
+    else:
+        print("\nUsage: python test_client.py <path_to_receipt_image>")
+
+
+--- FILE: ticket_parser.py ---
+
+"""Parse raw OCR lines into structured ticket information.
+
+This module uses pattern matching to identify common delivery
+platform receipt formats (Deliveroo, Uber Eats, Bolt Food, etc.).
+"""
+
+import re
+from .schemas import TicketInfo, DishItem
+
+# ── Platform detection ─────────────────────────────────────────
+PLATFORM_PATTERNS = {
+    "Deliveroo":  r"(?i)deliveroo",
+    "Uber Eats":  r"(?i)uber\s*eats",
+    "Bolt Food":  r"(?i)bolt\s*food",
+    "Just Eat":   r"(?i)just\s*eat",
+    "Glovo":      r"(?i)glovo",
+    "Burger King": r"(?i)burger\s*king",
+}
+
+# ── Price regex (handles 12.9€, 12,90 €, 12.90zł, PLN 12.50) ──────────
+PRICE_RE = re.compile(r"(?:(?:\b[A-Za-z]{3}\s*)|[€$£zZł]\s*)?(\d+[.,]\d{1,2})(?:\s*[€$£zZł]|[A-Za-z]{3})?")
+
+# ── Order ID patterns ─────────────────────────────────────────
+ORDER_ID_RE = re.compile(r"#\s*(\w+[\d]+)")
+
+# ── Quantity + item pattern (e.g. "1x  SANDWICH GREC POULET") ─
+ITEM_RE = re.compile(r"(\d+)\s*[xX×]\s+(.+)")
+
+# ── Payment Method Patterns ───────────────────────────────────
+PAYMENT_PATTERNS = {
+    "Carte Bancaire": r"(?i)(carte\s*bancaire|cb|visa|mastercard|amex)",
+    "Espèces": r"(?i)(espèces|cash|gotówka)",
+    "Ticket Restaurant": r"(?i)(ticket\s*restaurant|tr)",
+    "Apple Pay": r"(?i)apple\s*pay",
+    "Google Pay": r"(?i)google\s*pay",
+    "PayPal": r"(?i)paypal",
+    "Blik": r"(?i)blik",
+}
+
+def _detect_platform(full_text: str) -> str | None:
+    for name, pattern in PLATFORM_PATTERNS.items():
+        if re.search(pattern, full_text):
+            return name
+    return None
+
+def _detect_payment_method(full_text: str) -> str | None:
+    for name, pattern in PAYMENT_PATTERNS.items():
+        if re.search(pattern, full_text):
+            return name
+    return None
+
+def _extract_price(text: str) -> float | None:
+    # regex search for number with optional currency around it
+    matches = re.findall(r"(\d+[.,]\d{1,2})", text)
+    if matches:
+        # If multiple numbers, heuristics needed. usually the last one or largest?
+        # For now, let's take the last one found in the line as it's often the total or line price
+        raw = matches[-1].replace(",", ".")
+        return float(raw)
+    return None
+
+def _detect_currency(full_text: str) -> str:
+    if "€" in full_text:
+        return "EUR"
+    if "£" in full_text:
+        return "GBP"
+    if "$" in full_text:
+        return "USD"
+    if re.search(r"(?i)(zł|pln)", full_text):
+        return "PLN"
+    return "EUR"
+
+
+def parse_ticket(lines: list[dict]) -> TicketInfo:
+    """Convert OCR lines into a structured TicketInfo object."""
+    full_text = "\n".join(l["text"] for l in lines)
+    texts = [l["text"] for l in lines]
+
+    # ── Platform ───────────────────────────────────────────────
+    platform = _detect_platform(full_text)
+
+    # ── Payment Method ─────────────────────────────────────────
+    payment_method = _detect_payment_method(full_text)
+
+    # ── Restaurant name ────────────────────────────────────────
+    restaurant_name = None
+    for i, t in enumerate(texts):
+        if re.search(r"(?i)deliveroo", t) and i + 1 < len(texts):
+            candidate = texts[i + 1].strip()
+            if candidate and not candidate.startswith("#"):
+                restaurant_name = candidate
+            break
+
+    # Fallback: look for a name field that isn't a known keyword
+    if not restaurant_name:
+        for t in texts[:5]:
+            cleaned = t.strip()
+            if (
+                cleaned
+                and not PRICE_RE.search(cleaned)
+                and not re.search(r"(?i)(livraison|commande|total|ventes)", cleaned)
+                and len(cleaned) > 2
+            ):
+                if not _detect_platform(cleaned):
+                    restaurant_name = cleaned
+                    break
+
+    # ── Display / Order ID ─────────────────────────────────────
+    display_id = None
+    m = ORDER_ID_RE.search(full_text)
+    if m:
+        display_id = m.group(1)
+
+    # ── Customer name ──────────────────────────────────────────
+    customer_name = None
+    for i, t in enumerate(texts):
+        if re.search(r"(?i)(préparer pour|prepared for|commande)", t):
+            # The customer name is typically on the next line
+            if i + 1 < len(texts):
+                candidate = texts[i + 1].strip()
+                if candidate and not PRICE_RE.search(candidate):
+                    customer_name = candidate
+    # Deliveroo-specific: name appears after date lines
+    if not customer_name:
+        for t in texts:
+            t_stripped = t.strip()
+            if re.match(r"^[A-Z][a-z]+$", t_stripped) and len(t_stripped) > 2:
+                customer_name = t_stripped
+                break
+
+    # ── Date ───────────────────────────────────────────────────
+    order_date = None
+    for t in texts:
+        dm = re.search(
+            r"(\d{1,2}\s*(?:janv|févr?|mars|avr|mai|juin|juil|août|sept|oct|nov|déc)\w*\.?\s*\d{4})",
+            t, re.IGNORECASE,
+        )
+        if dm:
+            order_date = dm.group(1).strip()
+            break
+
+    # ── Dishes ─────────────────────────────────────────────────
+    dishes: list[DishItem] = []
+    current_dish: DishItem | None = None
+
+    for t in texts:
+        item_match = ITEM_RE.match(t.strip())
+        if item_match:
+            # Save previous dish
+            if current_dish:
+                dishes.append(current_dish)
+
+            qty = int(item_match.group(1))
+            name_and_price = item_match.group(2)
+            price = _extract_price(name_and_price)
+            name = PRICE_RE.sub("", name_and_price).strip()
+
+            current_dish = DishItem(
+                name=name, quantity=qty, price=price, options=[]
+            )
+        elif current_dish and re.match(r"^[·•.\-]\s*", t.strip()):
+            # This is an option line belonging to the current dish
+            option = re.sub(r"^[·•.\-]\s*", "", t.strip())
+            if option.upper() not in ("OUI", "NON"):
+                current_dish.options.append(option)
+
+    if current_dish:
+        dishes.append(current_dish)
+
+    # ── Total ──────────────────────────────────────────────────
+    total = None
+    for t in texts:
+        # Search for Total, Ventes, Suma (PL), Razem (PL)
+        if re.search(r"(?i)\b(total|ventes|suma|razem)\b", t):
+            total = _extract_price(t)
+            if total:
+                break
+
+    return TicketInfo(
+        restaurant_name=restaurant_name,
+        display_id=display_id,
+        platform=platform,
+        order_date=order_date,
+        customer_name=customer_name,
+        payment_method=payment_method,
+        total=total,
+        currency=_detect_currency(full_text),
+        dishes=dishes,
+        raw_text=full_text,
+    )
+
+
+--- FILE: .pytest_cache/.gitignore ---
+
+# Created by pytest automatically.
+*
+
+
+--- FILE: .pytest_cache/CACHEDIR.TAG ---
+
+Signature: 8a477f597d28d172789f06886806bc55
+# This file is a cache directory tag created by pytest.
+# For information about cache directory tags, see:
+#	https://bford.info/cachedir/spec.html
+
+
+--- FILE: .pytest_cache/README.md ---
+
+# pytest cache directory #
+
+This directory contains data from the pytest's cache plugin,
+which provides the `--lf` and `--ff` options, as well as the `cache` fixture.
+
+**Do not** commit this to version control.
+
+See [the docs](https://docs.pytest.org/en/stable/how-to/cache.html) for more information.
+
+
+--- FILE: .pytest_cache/v/cache/lastfailed ---
+
+{}
+
+--- FILE: .pytest_cache/v/cache/nodeids ---
+
+[
+  "tests/test_api.py::test_extract_missing_file",
+  "tests/test_api.py::test_health",
+  "tests/test_api.py::test_upload_mock_ocr",
+  "tests/test_api.py::test_upload_wrong_type",
+  "tests/test_parser.py::test_currency_pln",
+  "tests/test_parser.py::test_dish_extraction",
+  "tests/test_parser.py::test_display_id",
+  "tests/test_parser.py::test_payment_method",
+  "tests/test_parser.py::test_platform_detection",
+  "tests/test_parser.py::test_restaurant_name",
+  "tests/test_parser.py::test_total_extraction"
+]
+
+--- FILE: .pytest_cache/v/cache/stepwise ---
+
+[]
+
+--- FILE: tests/__init__.py ---
+
+
+
+--- FILE: tests/test_api.py ---
+
+"""tests/test_api.py — FastAPI endpoint integration tests."""
+
+import pytest
+from fastapi.testclient import TestClient
+from receipt_service.main import app
+from unittest.mock import patch, MagicMock
+import numpy as np
+
+
+client = TestClient(app)
+
+def test_health():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+@patch("receipt_service.main.image_from_url")
+def test_extract_invalid_url(mock_from_url):
+    mock_from_url.side_effect = ValueError("Failed connection")
+    response = client.post("/tickets/extract", json={"image_url": "http://invalid.url/img.jpg"})
+    assert response.status_code == 400
+
+
+@patch("receipt_service.main.run_ocr")
+@patch("receipt_service.main.image_from_bytes")
+def test_upload_mock_ocr(mock_img_from_bytes, mock_run_ocr):
+    # Mock return values
+    mock_img_from_bytes.return_value = np.zeros((100, 100, 3), dtype=np.uint8)
+    mock_run_ocr.return_value = [
+        {"text": "Deliveroo", "score": 0.99, "bbox": [[0,0],[100,0],[100,20],[0,20]]}
+    ]
+
+    response = client.post(
+        "/tickets/upload",
+        files={"file": ("test.jpg", b"fake image bytes", "image/jpeg")},
+    )
+    
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["ticket"]["platform"] == "Deliveroo"
+    assert "processing_time_ms" in data
+
+def test_upload_wrong_type():
+    response = client.post(
+        "/tickets/upload",
+        files={"file": ("test.txt", b"not an image", "text/plain")},
+    )
+    assert response.status_code == 400
+
+
+--- FILE: tests/test_parser.py ---
+
+"""tests/test_parser.py — Unit tests for ticket_parser."""
+
+import pytest
+from receipt_service.ticket_parser import parse_ticket
+
+# Mock data simulating OCR output
+DELIVEROO_LINES = [
+    {"text": "Deliveroo", "score": 0.99, "bbox": [[0,0],[100,0],[100,20],[0,20]]},
+    {"text": "Tava",      "score": 0.98, "bbox": [[0,20],[100,20],[100,40],[0,40]]},
+    {"text": "#8996",     "score": 0.99, "bbox": [[0,40],[100,40],[100,60],[0,60]]},
+    {"text": "1x SANDWICH GREC POULET 12.9€", "score": 0.95,
+     "bbox": [[0,80],[300,80],[300,100],[0,100]]},
+     {"text": "Total 12.90 €", "score": 0.95, "bbox": [[0,120],[300,120],[300,140],[0,140]]},
+     {"text": "Paiement par Carte Bancaire", "score": 0.95, "bbox": [[0,160],[300,160],[300,180],[0,180]]}
+]
+
+BURGER_KING_PLN = [
+    {"text": "Burger King", "score": 0.99, "bbox": [[0,0],[100,0],[100,20],[0,20]]},
+    {"text": "Whopper 25.50 zł", "score": 0.95, "bbox": [[0,40],[300,40],[300,60],[0,60]]},
+    {"text": "SUMA PLN 25.50", "score": 0.95, "bbox": [[0,80],[300,80],[300,100],[0,100]]}
+]
+
+def test_platform_detection():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert ticket.platform == "Deliveroo"
+
+def test_restaurant_name():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert ticket.restaurant_name == "Tava"
+
+def test_display_id():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert ticket.display_id == "8996"
+
+def test_dish_extraction():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert len(ticket.dishes) == 1
+    assert ticket.dishes[0].name == "SANDWICH GREC POULET"
+    assert ticket.dishes[0].price == 12.9
+    assert ticket.dishes[0].quantity == 1
+
+def test_total_extraction():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert ticket.total == 12.90
+    assert ticket.currency == "EUR"
+
+def test_payment_method():
+    ticket = parse_ticket(DELIVEROO_LINES)
+    assert ticket.payment_method == "Carte Bancaire"
+
+def test_currency_pln():
+    ticket = parse_ticket(BURGER_KING_PLN)
+    assert ticket.currency == "PLN"
+    assert ticket.total == 25.50
+    assert ticket.platform == "Burger King"

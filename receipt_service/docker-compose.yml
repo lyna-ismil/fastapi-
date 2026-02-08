@@ -1,0 +1,20 @@
+version: "3.9"
+services:
+  receipt-api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      # Mount a local directory for testing/processing if needed
+      # - ./receipts:/data/receipts
+      # For development, we can mount source code to avoid rebuilding
+      - ./:/app
+    environment:
+      - RECEIPT_LOG_LEVEL=INFO
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
