@@ -1,7 +1,7 @@
 """
 FastAPI service: Search Ticket Informations
 
-Accepts a file path or uploaded image, runs PaddleOCR, and returns
+Accepts a file path or uploaded image, runs OCR, and returns
 structured ticket data (restaurant name, display ID, platform, dishes).
 
 Run with:
@@ -91,7 +91,8 @@ async def extract_from_url(req: ImageUrlRequest):
                 processing_time_ms=processing_time
             )
 
-        ticket = parse_ticket(lines)
+        # Pass image_url for date fallback extraction
+        ticket = parse_ticket(lines, filename_or_url=req.image_url)
         processing_time = (time.time() - start_time) * 1000
         
         return TicketResponse(
@@ -140,7 +141,8 @@ async def extract_from_upload(file: UploadFile = File(...)):
                 processing_time_ms=processing_time
             )
 
-        ticket = parse_ticket(lines)
+        # Pass filename for date fallback extraction
+        ticket = parse_ticket(lines, filename_or_url=file.filename)
         processing_time = (time.time() - start_time) * 1000
         
         return TicketResponse(

@@ -1,190 +1,180 @@
-"""Parse raw OCR lines into structured ticket information.
-
-This module uses pattern matching to identify common delivery
-platform receipt formats (Deliveroo, Uber Eats, Bolt Food, etc.).
-"""
+"""ticket_parser.py — Generic & Tunisian Receipt Parser."""
 
 import re
+from typing import List, Optional
 from .schemas import TicketInfo, DishItem
 
-# ── Platform detection ─────────────────────────────────────────
-PLATFORM_PATTERNS = {
-    "Deliveroo":  r"(?i)deliveroo",
-    "Uber Eats":  r"(?i)uber\s*eats",
-    "Bolt Food":  r"(?i)bolt\s*food",
-    "Just Eat":   r"(?i)just\s*eat",
-    "Glovo":      r"(?i)glovo",
-    "Burger King": r"(?i)burger\s*king",
+# ── Global Patterns ───────────────────────────────────────────
+
+# Matches prices like: 12.500, 12,500, 12.50, 1500 (millimes)
+# In Tunisia, 3 decimals is standard (1.500 = 1 DT 500 millimes)
+# We look for a number with 2-3 decimals, optionally followed by currency symbol.
+PRICE_RE = re.compile(r"(?:\b[A-Z]{2,3}\s*)?(\d+[.,]\d{2,3})(?:\s*[€$£DdTt]|Millimes)?")
+
+# ── Keywords ──────────────────────────────────────────────────
+PLATFORM_KEYWORDS = {
+    "Keytchens": r"(?i)keytchens",
+    "Deliveroo": r"(?i)deliveroo",
+    "Uber Eats": r"(?i)uber\s*eats",
+    "Glovo":     r"(?i)glovo",
+    "Monoprix":  r"(?i)monoprix",
+    "Carrefour": r"(?i)carrefour",
+    "Aziza":     r"(?i)aziza",
+    "Mg":        r"(?i)\bmg\b|magasin\s*g[ée]n[ée]ral",
 }
 
-# ── Price regex (handles 12.9€, 12,90 €, 12.90zł, PLN 12.50) ──────────
-PRICE_RE = re.compile(r"(?:(?:\b[A-Za-z]{3}\s*)|[€$£zZł]\s*)?(\d+[.,]\d{1,2})(?:\s*[€$£zZł]|[A-Za-z]{3})?")
+TOTAL_KEYWORDS = r"(?i)(total|totale|net\s*[àa]\s*payer|montant|somme|payé|amount)"
 
-# ── Order ID patterns ─────────────────────────────────────────
-ORDER_ID_RE = re.compile(r"#\s*(\w+[\d]+)")
+# ── Helper Functions ──────────────────────────────────────────
 
-# ── Quantity + item pattern (e.g. "1x  SANDWICH GREC POULET") ─
-ITEM_RE = re.compile(r"(\d+)\s*[xX×]\s+(.+)")
+def _parse_price(price_str: str) -> float:
+    """
+    Convert a price string to float.
+    Handles Tunisian '1.500' vs European '1,50'.
+    """
+    clean = price_str.replace(",", ".").replace(" ", "")
+    try:
+        val = float(clean)
+        return val
+    except ValueError:
+        return 0.0
 
-# ── Payment Method Patterns ───────────────────────────────────
-PAYMENT_PATTERNS = {
-    "Carte Bancaire": r"(?i)(carte\s*bancaire|cb|visa|mastercard|amex)",
-    "Espèces": r"(?i)(espèces|cash|gotówka)",
-    "Ticket Restaurant": r"(?i)(ticket\s*restaurant|tr)",
-    "Apple Pay": r"(?i)apple\s*pay",
-    "Google Pay": r"(?i)google\s*pay",
-    "PayPal": r"(?i)paypal",
-    "Blik": r"(?i)blik",
-}
-
-def _detect_platform(full_text: str) -> str | None:
-    for name, pattern in PLATFORM_PATTERNS.items():
-        if re.search(pattern, full_text):
+def _detect_platform(text: str) -> str | None:
+    for name, pattern in PLATFORM_KEYWORDS.items():
+        if re.search(pattern, text):
             return name
     return None
 
-def _detect_payment_method(full_text: str) -> str | None:
-    for name, pattern in PAYMENT_PATTERNS.items():
-        if re.search(pattern, full_text):
-            return name
+def _extract_date(text: str, filename_or_url: str = "") -> str | None:
+    """Extract date from text, fallback to filename/URL."""
+    # 1. OCR Text: Common formats DD/MM/YYYY
+    match_ocr = re.search(r"(\d{2}[/-]\d{2}[/-]\d{4})", text)
+    if match_ocr:
+        return match_ocr.group(1).replace("-", "/")
+    
+    # 2. OCR Text / URL Fallback: ISO Format YYYY-MM-DD
+    # Often found in Keytchens URLs: ...orders/summary_2026-02-06.jpg
+    # Or filenames: receipt_2026-02-06.jpg
+    
+    # Search in text first
+    match_iso_text = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+    if match_iso_text:
+        return match_iso_text.group(1)
+
+    # Search in filename/URL if provided
+    if filename_or_url:
+        match_iso_url = re.search(r"(\d{4}-\d{2}-\d{2})", filename_or_url)
+        if match_iso_url:
+            return match_iso_url.group(1)
+            
     return None
 
-def _extract_price(text: str) -> float | None:
-    # regex search for number with optional currency around it
-    matches = re.findall(r"(\d+[.,]\d{1,2})", text)
-    if matches:
-        # If multiple numbers, heuristics needed. usually the last one or largest?
-        # For now, let's take the last one found in the line as it's often the total or line price
-        raw = matches[-1].replace(",", ".")
-        return float(raw)
-    return None
-
-def _detect_currency(full_text: str) -> str:
-    if "€" in full_text:
-        return "EUR"
-    if "£" in full_text:
-        return "GBP"
-    if "$" in full_text:
-        return "USD"
-    if re.search(r"(?i)(zł|pln)", full_text):
-        return "PLN"
-    return "EUR"
-
-
-def parse_ticket(lines: list[dict]) -> TicketInfo:
-    """Convert OCR lines into a structured TicketInfo object."""
+def parse_ticket(lines: List[dict], filename_or_url: str = "") -> TicketInfo:
+    """
+    Parse OCR lines into structured data with Tunisian context support.
+    
+    Args:
+        lines: List of OCR dicts {'text': '...', 'bbox': ...}
+        filename_or_url: Source string to extract date fallback.
+    """
     full_text = "\n".join(l["text"] for l in lines)
     texts = [l["text"] for l in lines]
-
-    # ── Platform ───────────────────────────────────────────────
+    
+    # 1. Platform & Name Detection
     platform = _detect_platform(full_text)
-
-    # ── Payment Method ─────────────────────────────────────────
-    payment_method = _detect_payment_method(full_text)
-
-    # ── Restaurant name ────────────────────────────────────────
     restaurant_name = None
-    for i, t in enumerate(texts):
-        if re.search(r"(?i)deliveroo", t) and i + 1 < len(texts):
-            candidate = texts[i + 1].strip()
-            if candidate and not candidate.startswith("#"):
-                restaurant_name = candidate
-            break
+    
+    # If platform known, use it as name (unless it's a courier like Deliveroo)
+    if platform and platform not in ["Deliveroo", "Uber Eats"]:
+        restaurant_name = platform
+    elif not restaurant_name:
+        # Fallback: Use first valid text line as merchant name
+        for line in lines[:3]:
+            t = line["text"].strip()
+            # Name validation: >3 chars, no numbers
+            if len(t) > 3 and not re.search(r"\d", t):
+                restaurant_name = t
+                break
+    
+    # 2. Date Extraction (OCR -> URL Fallback)
+    order_date = _extract_date(full_text, filename_or_url)
+    
+    # 3. Currency Detection (Context-aware)
+    currency = "EUR" # Default
+    # Check for TND specific symbols or 3-decimal context
+    if re.search(r"(?i)(TND|DT|Dinar|Millimes)", full_text):
+        currency = "TND"
+    elif "€" in full_text:
+        currency = "EUR"
+    elif "$" in full_text:
+        currency = "USD"
+    # If explicit 3-decimal prices are found and no other currency symbol, imply TND
+    elif re.search(r"\d+\.\d{3}\b", full_text):
+         currency = "TND"
 
-    # Fallback: look for a name field that isn't a known keyword
-    if not restaurant_name:
-        for t in texts[:5]:
-            cleaned = t.strip()
-            if (
-                cleaned
-                and not PRICE_RE.search(cleaned)
-                and not re.search(r"(?i)(livraison|commande|total|ventes)", cleaned)
-                and len(cleaned) > 2
-            ):
-                if not _detect_platform(cleaned):
-                    restaurant_name = cleaned
+    # 4. Item & Total Extraction
+    dishes = []
+    total_val = None
+    total_index = len(lines) # Stop parsing items at Total line
+    
+    # Locate Total first
+    for i, line in enumerate(lines):
+        if re.search(TOTAL_KEYWORDS, line["text"]):
+            prices = re.findall(PRICE_RE, line["text"])
+            if prices:
+                total_val = _parse_price(prices[-1])
+                total_index = i
+                break
+            # Check next line for dangling total value
+            elif i + 1 < len(lines):
+                prices_next = re.findall(PRICE_RE, lines[i+1]["text"])
+                if prices_next:
+                    total_val = _parse_price(prices_next[0])
+                    total_index = i + 1
                     break
-
-    # ── Display / Order ID ─────────────────────────────────────
-    display_id = None
-    m = ORDER_ID_RE.search(full_text)
-    if m:
-        display_id = m.group(1)
-
-    # ── Customer name ──────────────────────────────────────────
-    customer_name = None
-    for i, t in enumerate(texts):
-        if re.search(r"(?i)(préparer pour|prepared for|commande)", t):
-            # The customer name is typically on the next line
-            if i + 1 < len(texts):
-                candidate = texts[i + 1].strip()
-                if candidate and not PRICE_RE.search(candidate):
-                    customer_name = candidate
-    # Deliveroo-specific: name appears after date lines
-    if not customer_name:
-        for t in texts:
-            t_stripped = t.strip()
-            if re.match(r"^[A-Z][a-z]+$", t_stripped) and len(t_stripped) > 2:
-                customer_name = t_stripped
-                break
-
-    # ── Date ───────────────────────────────────────────────────
-    order_date = None
-    for t in texts:
-        dm = re.search(
-            r"(\d{1,2}\s*(?:janv|févr?|mars|avr|mai|juin|juil|août|sept|oct|nov|déc)\w*\.?\s*\d{4})",
-            t, re.IGNORECASE,
-        )
-        if dm:
-            order_date = dm.group(1).strip()
-            break
-
-    # ── Dishes ─────────────────────────────────────────────────
-    dishes: list[DishItem] = []
-    current_dish: DishItem | None = None
-
-    for t in texts:
-        item_match = ITEM_RE.match(t.strip())
-        if item_match:
-            # Save previous dish
-            if current_dish:
-                dishes.append(current_dish)
-
-            qty = int(item_match.group(1))
-            name_and_price = item_match.group(2)
-            price = _extract_price(name_and_price)
-            name = PRICE_RE.sub("", name_and_price).strip()
-
-            current_dish = DishItem(
-                name=name, quantity=qty, price=price, options=[]
-            )
-        elif current_dish and re.match(r"^[·•.\-]\s*", t.strip()):
-            # This is an option line belonging to the current dish
-            option = re.sub(r"^[·•.\-]\s*", "", t.strip())
-            if option.upper() not in ("OUI", "NON"):
-                current_dish.options.append(option)
-
-    if current_dish:
-        dishes.append(current_dish)
-
-    # ── Total ──────────────────────────────────────────────────
-    total = None
-    for t in texts:
-        # Search for Total, Ventes, Suma (PL), Razem (PL)
-        if re.search(r"(?i)\b(total|ventes|suma|razem)\b", t):
-            total = _extract_price(t)
-            if total:
-                break
+    
+    # Parse Items (Reverse order or Top-down? Top-down is standard)
+    for i in range(total_index):
+        line = lines[i]
+        t = line["text"].strip()
+        
+        # Skip noise / platform headers
+        if len(t) < 3 or _detect_platform(t):
+            continue
+        
+        # Generic Item Pattern: "Text <spaces> Price"
+        # Adjusted to be more lenient on spaces
+        # Group 1: Item Name (Greedy)
+        # Group 2: Price (At end of string)
+        match = re.search(r"^(.+?)\s+(\d+[.,]\d{2,3})$", t)
+        
+        if match:
+            # Check if line seems to be valid item info
+            name_raw = match.group(1).strip()
+            price = _parse_price(match.group(2))
+            
+            # Additional heuristic: Price shouldn't be too huge (unless it's Millimes?)
+            # In TND, 1.500 is 1.5. If inputs are 1500 without dot, it's ambiguous.
+            # Assuming inputs always have dot/comma for decimals as per regex.
+            
+            if price > 0 and len(name_raw) > 2:
+                # Check for explicit quantity "2x ..."
+                qty = 1
+                qty_match = re.search(r"^(\d+)\s*[xX]\s+(.+)", name_raw)
+                if qty_match:
+                    qty = int(qty_match.group(1))
+                    name = qty_match.group(2).strip()
+                else:
+                    name = name_raw
+                
+                dishes.append(DishItem(name=name, quantity=qty, price=price))
 
     return TicketInfo(
         restaurant_name=restaurant_name,
-        display_id=display_id,
         platform=platform,
         order_date=order_date,
-        customer_name=customer_name,
-        payment_method=payment_method,
-        total=total,
-        currency=_detect_currency(full_text),
+        total=total_val,
+        currency=currency,
         dishes=dishes,
-        raw_text=full_text,
+        raw_text=full_text
     )

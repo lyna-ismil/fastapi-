@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+project_context.txt
+.env
+.clinerules
+.cursorrules
